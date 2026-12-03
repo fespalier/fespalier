@@ -9,18 +9,18 @@
 // or empty.
 
 /// The version [pinnedChecksums] belongs to, or `''` when nothing is pinned.
-const pinnedVersion = '0.26.0';
+const pinnedVersion = '0.27.0';
 
 /// Release target -> SHA-256 of its archive (`fsp-<target>.tar.gz` / `.zip`).
 const pinnedChecksums = <String, String>{
   'aarch64-apple-darwin':
-      'ed8503bb49a6503f0ec8faaade17b50a030f56e494ebd299cbf3183439301540',
+      'dd22b846cecdcaaad5bfaa01f4cd25237a906742c089d673ce14a8d176c3c07a',
   'aarch64-unknown-linux-gnu':
-      '0e06de5126b2d218e27ba2b50d06cbfd5570c63638a447e2018c841bc1981314',
+      'b05f9b37d4d487eb6bb7a487dc3fe6592428dc49b9ce41de08ab8def6793d877',
   'x86_64-apple-darwin':
-      '40813380c38f6f3e7bdcb2b9dc83e42589b7a2b765e0b34612f187dec6d34a1d',
+      '5094cebb327649ebe85b8c3326fcf02942f6a64004268ecc3d6fd895dd1bebef',
   'x86_64-pc-windows-msvc':
-      '127b270695ce4b91f1dd6aa74d4f0924d727bad36c068bd2d368df38805a202f',
+      'b2f52a844c08a687d8a5c7d0dd61860144a7f9a394bdbda1d94c01e55e10918b',
   'x86_64-unknown-linux-gnu':
-      '3eb148210531af6d75fee91df89a4d29ae2804fbb900d2f8195ef89ed0d16eb5',
+      '57972edd882096b0f02777811ae50fa3501b0cc117e559f67012951294d61fb5',
 };

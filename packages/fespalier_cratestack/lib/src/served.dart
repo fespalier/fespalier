@@ -25,11 +25,16 @@ enum ServedFrom {
 final class Served<T> {
   /// A [value] from [source]. [fetchedAt] is when the server last answered this read for this
   /// account (null when never, on this device); [stale] says it is older than the read's `maxAge`.
+  ///
+  /// [refreshing] and [refreshError] are set only by `serveSavedFirst` (since the release after
+  /// 0.26.0); `serve` leaves them at their defaults.
   const Served(
     this.value, {
     required this.source,
     required this.fetchedAt,
     required this.stale,
+    this.refreshing = false,
+    this.refreshError,
   });
 
   /// The value.
@@ -46,6 +51,17 @@ final class Served<T> {
 
   /// Whether the server has never answered this read on this device (an empty list offline, say).
   bool get neverFetched => fetchedAt == null;
+
+  /// Whether this is the saved copy, shown while the server is asked again (`serveSavedFirst`): a
+  /// newer value follows. A page shows a thin progress line, never a full-page spinner.
+  final bool refreshing;
+
+  /// Why asking the server again failed, when the saved copy is kept on screen anyway
+  /// (`serveSavedFirst`): the server failed for now (`CrateStackUnavailable`, `CrateStackInFlight`)
+  /// or the session is being renewed (`CrateStackUnauthenticated`). A page says so next to the
+  /// copy, with a retry. Null when the server answered, and when it could not be reached: being
+  /// offline is [source] `local` with no error.
+  final CrateStackFailure? refreshError;
 }
 
 /// Where a read looks first.
@@ -115,97 +131,215 @@ extension CrateStackServeRef on Ref {
         'fespalier_cratestack: serve needs a fetch unless the policy is localOnly',
       );
     }
-    final scope = watch(crateStackScope);
-    final wipes = read(crateStackWipes);
-    final generation = scope == null ? 0 : wipes.of(scope);
-    watch(crateStackRevision(tag ?? _tagOf(key)));
-    final cache = watch(readCache);
-    final errors = read(crateStackErrors);
-
-    Served<T>? fromCache(CachedAnswer? hit) {
-      if (hit == null) return null;
-      try {
-        return Served<T>(
-          codec.fromJson(hit.json),
-          source: ServedFrom.local,
-          fetchedAt: hit.fetchedAt,
-          stale: _stale(hit.fetchedAt, maxAge),
-        );
-      } on Object {
-        // A saved answer that no longer decodes is as good as none.
-        return null;
-      }
-    }
-
-    Served<T> nothingStored() {
-      if (empty != null) {
-        return Served<T>(
-          empty(),
-          source: ServedFrom.local,
-          fetchedAt: null,
-          stale: false,
-        );
-      }
-      throw CrateStackNoLocalData(key);
-    }
-
-    FutureOr<CachedAnswer?> saved() =>
-        scope == null ? null : cache.read(scope, key, codec.version);
+    final read = _Read<T>(this, key, codec, fetch, empty, maxAge, tag);
 
     Future<Served<T>> fromNetwork() async {
       final T value;
       try {
         value = await fetch!();
       } on Object catch (error) {
-        final failure = errors.classify(error);
+        final failure = read.errors.classify(error);
         if (failure is! CrateStackOffline || policy == ReadPolicy.serverOnly) {
           if (failure is CrateStackOffline) throw failure;
           rethrow;
         }
-        final hit = fromCache(await saved());
-        return hit ?? nothingStored();
+        final hit = read.fromCache(await read.saved());
+        return hit ?? read.nothingStored();
       }
-      final at = clock.now();
-      // Not for an account that signed out (or a read that was rebuilt) while the call was in
-      // the air: its sign-out wipe must stay done.
-      if (scope != null &&
-          mounted &&
-          read(crateStackScope) == scope &&
-          wipes.of(scope) == generation) {
-        try {
-          await cache.write(scope, key, codec.version, codec.toJson(value), at);
-        } on Object catch (error) {
-          // A cache that cannot save is a missing cache, not a failed read.
-          if (kDebugMode) {
-            debugPrint(
-              'fespalier_cratestack: could not save the read $key: $error',
-            );
-          }
-        }
-      }
-      return Served<T>(
-        value,
-        source: ServedFrom.network,
-        fetchedAt: at,
-        stale: false,
-      );
+      return read.save(value);
     }
 
     switch (policy) {
       case ReadPolicy.localOnly:
         return andThen<CachedAnswer?, Served<T>>(
-          saved(),
-          (hit) => fromCache(hit) ?? nothingStored(),
+          read.saved(),
+          (hit) => read.fromCache(hit) ?? read.nothingStored(),
         );
       case ReadPolicy.cacheFirst:
-        return andThen<CachedAnswer?, Served<T>>(saved(), (hit) {
-          final served = fromCache(hit);
+        return andThen<CachedAnswer?, Served<T>>(read.saved(), (hit) {
+          final served = read.fromCache(hit);
           return served ?? fromNetwork();
         });
       case ReadPolicy.networkFirst:
       case ReadPolicy.serverOnly:
         return fromNetwork();
     }
+  }
+
+  /// The saved copy at once, then the server's answer (since the release after 0.26.0): for a
+  /// `data.dart` that returns a `Stream`, so a page that was shown before (on this run or the last
+  /// one) opens on what it showed instead of a loading page, and never goes blank while it loads.
+  ///
+  /// With a saved answer for [key] (this account's, under [crateStackScope]) it yields it first
+  /// with `refreshing: true`, then asks the server:
+  ///
+  /// - **The server answers:** the answer, saved like `serve` saves it, `source: network`.
+  /// - **`CrateStackOffline`:** the copy again, `refreshing: false`: offline is `source: local`.
+  /// - **A failure that can pass** (`CrateStackUnavailable`, `CrateStackInFlight`, a
+  ///   `CrateStackUnauthenticated` that is not `CrateStackSessionEnded`): the copy again with that
+  ///   failure as `refreshError`, for the page to say next to the data.
+  /// - **Anything else** (a refusal, a session that ended, a conflict, an error no reader knows):
+  ///   the stream fails with it, and the page shows `error.dart`. A refusal is the answer: it is
+  ///   never kept behind the copy.
+  ///
+  /// With nothing saved it is `serve` with `ReadPolicy.networkFirst`, as one value: the page shows
+  /// `loading.dart` until the server answers, and offline it serves [empty] or fails with
+  /// `CrateStackNoLocalData`.
+  ///
+  /// It watches what `serve` watches ([crateStackScope], `crateStackRevision(tag)`), so a sign-in
+  /// change or a bump of [tag] starts it again: the copy (now the newest answer) at once, then the
+  /// server. Each start asks the server once; there is no `freshness` on a `Stream`, so the app
+  /// decides when to start it again (a pull, a timer of its own, a revision bump).
+  Stream<Served<T>> serveSavedFirst<T>({
+    required String key,
+    required ServedCodec<T> codec,
+    required Future<T> Function() fetch,
+    T Function()? empty,
+    Duration? maxAge,
+    String? tag,
+  }) {
+    // Everything watched is watched now, while the provider builds; the stream runs later.
+    final read = _Read<T>(this, key, codec, fetch, empty, maxAge, tag);
+    return _savedFirst(read, fetch);
+  }
+
+  Stream<Served<T>> _savedFirst<T>(
+    _Read<T> read,
+    Future<T> Function() fetch,
+  ) async* {
+    final copy = read.fromCache(await read.saved());
+    if (copy != null) yield _copy(copy, refreshing: true);
+    final T value;
+    try {
+      value = await fetch();
+    } on Object catch (error) {
+      final failure = read.errors.classify(error);
+      if (failure is CrateStackOffline) {
+        yield copy ?? read.nothingStored();
+        return;
+      }
+      if (copy != null && _passes(failure)) {
+        yield _copy(copy, refreshError: failure);
+        return;
+      }
+      rethrow;
+    }
+    yield await read.save(value);
+  }
+}
+
+/// Whether [failure] can go away by itself, so a page keeps its copy and says the refresh failed.
+bool _passes(CrateStackFailure? failure) => switch (failure) {
+  CrateStackUnavailable() || CrateStackInFlight() => true,
+  CrateStackSessionEnded() => false,
+  CrateStackUnauthenticated() => true,
+  _ => false,
+};
+
+/// [served] marked as shown while the server is asked again, or as kept after [refreshError].
+Served<T> _copy<T>(
+  Served<T> served, {
+  bool refreshing = false,
+  CrateStackFailure? refreshError,
+}) => Served<T>(
+  served.value,
+  source: served.source,
+  fetchedAt: served.fetchedAt,
+  stale: served.stale,
+  refreshing: refreshing,
+  refreshError: refreshError,
+);
+
+/// One read's place in the store, for `serve` and `serveSavedFirst`: what both watch, and how a
+/// value is saved and read back.
+final class _Read<T> {
+  _Read(
+    this.ref,
+    this.key,
+    this.codec,
+    this.fetch,
+    this.empty,
+    this.maxAge,
+    String? tag,
+  ) : scope = ref.watch(crateStackScope),
+      wipes = ref.read(crateStackWipes),
+      errors = ref.read(crateStackErrors) {
+    generation = scope == null ? 0 : wipes.of(scope!);
+    ref.watch(crateStackRevision(tag ?? _tagOf(key)));
+    cache = ref.watch(readCache);
+  }
+
+  final Ref ref;
+  final String key;
+  final ServedCodec<T> codec;
+  final Future<T> Function()? fetch;
+  final T Function()? empty;
+  final Duration? maxAge;
+  final String? scope;
+  final WipeGenerations wipes;
+  final CrateStackErrors errors;
+  late final int generation;
+  late final ReadCache cache;
+
+  Served<T>? fromCache(CachedAnswer? hit) {
+    if (hit == null) return null;
+    try {
+      return Served<T>(
+        codec.fromJson(hit.json),
+        source: ServedFrom.local,
+        fetchedAt: hit.fetchedAt,
+        stale: _stale(hit.fetchedAt, maxAge),
+      );
+    } on Object {
+      // A saved answer that no longer decodes is as good as none.
+      return null;
+    }
+  }
+
+  Served<T> nothingStored() {
+    final empty = this.empty;
+    if (empty != null) {
+      return Served<T>(
+        empty(),
+        source: ServedFrom.local,
+        fetchedAt: null,
+        stale: false,
+      );
+    }
+    throw CrateStackNoLocalData(key);
+  }
+
+  FutureOr<CachedAnswer?> saved() {
+    final scope = this.scope;
+    return scope == null ? null : cache.read(scope, key, codec.version);
+  }
+
+  /// [value] as the server's answer now, saved for this account unless it signed out (or the read
+  /// was rebuilt) while the call was in the air: its sign-out wipe must stay done.
+  Future<Served<T>> save(T value) async {
+    final at = clock.now();
+    final scope = this.scope;
+    if (scope != null &&
+        ref.mounted &&
+        ref.read(crateStackScope) == scope &&
+        wipes.of(scope) == generation) {
+      try {
+        await cache.write(scope, key, codec.version, codec.toJson(value), at);
+      } on Object catch (error) {
+        // A cache that cannot save is a missing cache, not a failed read.
+        if (kDebugMode) {
+          debugPrint(
+            'fespalier_cratestack: could not save the read $key: $error',
+          );
+        }
+      }
+    }
+    return Served<T>(
+      value,
+      source: ServedFrom.network,
+      fetchedAt: at,
+      stale: false,
+    );
   }
 }
 

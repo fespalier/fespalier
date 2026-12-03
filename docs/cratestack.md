@@ -247,7 +247,9 @@ To read a generated provider with no offline fallback, select it as fespalier sa
 (`ProviderListenable<AsyncValue<Order>> data(Ref ref, {required int id}) => orderProvider(id)`).
 
 The policies are `networkFirst` (default), `cacheFirst`, `localOnly` and `serverOnly`. Only `CrateStackOffline`
-falls back to the device; a refusal is the answer. See [Offline-first](offline-first.md#reads).
+falls back to the device; a refusal is the answer. See [Offline-first](offline-first.md#reads). For a page that
+should open on its saved copy and then refresh, return `ref.serveSavedFirst(...)`, a `Stream` (since the release
+after 0.26.0, [the saved copy first](offline-first.md#the-saved-copy-first-servesavedfirst)).
 
 ## 5. Actions
 

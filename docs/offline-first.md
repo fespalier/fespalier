@@ -59,6 +59,34 @@ The rules that keep it honest:
 The `Freshness` rules of `data.dart` (`staleTime`, `refetchOnResume`, `refetchOnReconnect`) still say _when_ a
 read runs again; `serve` says where its answer comes from.
 
+### The saved copy first: `serveSavedFirst`
+
+Since the release after 0.26.0. `networkFirst` waits for the server on every load, so a page opened again (its data
+provider was disposed when you left it) or after a restart shows `loading.dart` even when the device has a copy.
+`serveSavedFirst` shows the copy at once and then the server's answer. A `data.dart` that returns a `Stream` uses it:
+
+```dart
+Stream<Served<List<Order>>> data(Ref ref) => ref.serveSavedFirst(
+  key: 'orders',
+  codec: _codec,
+  empty: () => const [],
+  fetch: () => ref.read(shopClient).models.order.list(),
+);
+```
+
+| The server                                                                                         | The stream yields                                                          |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| (before it answers, with a copy saved)                                                             | the copy, `refreshing: true`                                               |
+| answers                                                                                            | the answer, saved, `source: network`                                       |
+| cannot be reached (`CrateStackOffline`)                                                            | the copy, `source: local`; with none, `empty()` or `CrateStackNoLocalData` |
+| fails for now (`CrateStackUnavailable`, `CrateStackInFlight`, a `CrateStackUnauthenticated` `401`) | the copy, with the failure as `refreshError`; with no copy, the failure    |
+| refuses, or the session ended, or a conflict, or an error no reader knows                          | the failure: `error.dart`, never the copy                                  |
+
+A page draws `refreshing` as a thin progress line and `refreshError` as a message next to the data, with a retry.
+With nothing saved it waits for the server, like `networkFirst`. A `data.dart` that returns a `Stream` has no
+`freshness`, so each start asks the server once: the app starts it again (a pull, its own timer, a
+`crateStackRevision` bump, which shows the newest copy and asks again).
+
 ## Intents
 
 ```dart

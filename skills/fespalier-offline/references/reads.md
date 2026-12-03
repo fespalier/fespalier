@@ -102,7 +102,24 @@ Future<List<Override>> startup() async {
 
 `value`, `source` (`ServedFrom.network` or `ServedFrom.local`), `fetchedAt` (when the server last answered this read for
 this account, on this device; null when never), `stale` (older than `maxAge`) and `neverFetched` (no `fetchedAt`). It
-is named `Served` so it does not clash with fespalier's `Freshness`.
+is named `Served` so it does not clash with fespalier's `Freshness`. Since the release after 0.26.0 it also has
+`refreshing` and `refreshError`, which only `serveSavedFirst` sets.
+
+## `serveSavedFirst`: the copy, then the server
+
+Since the release after 0.26.0. `Stream<Served<T>> data(Ref ref) => ref.serveSavedFirst(key:, codec:, fetch:, empty:,
+maxAge:, tag:)`, the same parameters as `serve` without `policy` (and `fetch` required). It watches what `serve`
+watches, while the provider builds.
+
+- A copy saved for this account: yielded first, `refreshing: true`. The page opens on it instead of `loading.dart`.
+- The answer: yielded and saved, as `networkFirst` saves it.
+- `CrateStackOffline`: the copy again (`refreshing: false`), else `empty()` or `CrateStackNoLocalData`.
+- `CrateStackUnavailable`, `CrateStackInFlight`, or a `CrateStackUnauthenticated` that is not
+  `CrateStackSessionEnded`: the copy again with the failure as `refreshError`; with no copy, the stream fails with it.
+- Anything else (a refusal, a session that ended, a conflict, an unknown error): the stream fails. A refusal is never
+  hidden behind the copy.
+- A `Stream` `data.dart` takes no `freshness`: each start asks once. A `crateStackRevision(tag)` bump starts it again
+  (the newest copy, then the server).
 
 ## Where the answer comes from
 

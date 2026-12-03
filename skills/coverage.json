@@ -999,6 +999,7 @@
         "docs/offline-first.md",
         "docs/offline-first.md#Two kinds of writes",
         "docs/offline-first.md#Reads",
+        "docs/offline-first.md#The saved copy first: `serveSavedFirst`",
         "docs/offline-first.md#Intents",
         "docs/offline-first.md#Owned rows",
         "docs/offline-first.md#Sync",

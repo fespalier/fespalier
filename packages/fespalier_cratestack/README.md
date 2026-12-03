@@ -112,7 +112,9 @@ this account (`fetchedAt`) and whether that is older than `maxAge` (`stale`). Po
 `cacheFirst`, `localOnly`, `serverOnly`. Only a connection failure falls back to the device; a refusal is the
 answer. An empty list offline is an answer (`neverFetched`); a single row with nothing saved is
 `CrateStackNoLocalData`. Keep `Freshness` in the same `data.dart`: it decides when the read runs again, `serve`
-decides where the answer comes from. Do not combine it with `dataCache`.
+decides where the answer comes from. Do not combine it with `dataCache`. `ref.serveSavedFirst` (since the release
+after 0.26.0) is a `Stream` for a `data.dart`: the saved copy at once (`refreshing`), then the server's answer; a
+failure that can pass keeps the copy (`refreshError`), a refusal does not.
 
 ## Write: intents
 

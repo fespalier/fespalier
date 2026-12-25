@@ -7,10 +7,28 @@ import 'package:fespalier/fespalier.dart' show Provider;
 import 'errors.dart';
 import 'intent.dart';
 import 'intent_queue.dart';
+import 'local_store.dart';
 import 'owned_rows.dart';
 import 'revision.dart';
 import 'scope.dart';
 import 'row_sync.dart';
+
+/// The [LocalStore] key holding the last server-reach timestamp for [scope].
+String lastReachedAtKey(String scope) =>
+    '${scopePrefix(scope)}sync/last_reached_at';
+
+/// Encodes a [DateTime] for [LocalStore] persistence.
+String encodeLastReachedAt(DateTime at) => '${at.millisecondsSinceEpoch}';
+
+/// Parses a persisted [DateTime] written by [encodeLastReachedAt] (or ISO-8601).
+DateTime? parseLastReachedAt(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  final ms = int.tryParse(raw);
+  if (ms != null) {
+    return DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true);
+  }
+  return DateTime.tryParse(raw);
+}
 
 /// Why a sync ran (reported, and used for the minimum interval).
 enum SyncReason {
@@ -60,6 +78,7 @@ final class SyncReport {
   const SyncReport({
     required this.reason,
     this.reachedServer = false,
+    this.reachedAt,
     this.pushed = 0,
     this.pulled = 0,
     this.rolledBack = const [],
@@ -71,6 +90,7 @@ final class SyncReport {
   /// A sync that did nothing because the last one was too recent.
   const SyncReport.skipped(this.reason)
     : reachedServer = false,
+      reachedAt = null,
       pushed = 0,
       pulled = 0,
       rolledBack = const [],
@@ -83,6 +103,9 @@ final class SyncReport {
 
   /// Whether CrateStack answered anything.
   final bool reachedServer;
+
+  /// When CrateStack answered during this run, or null when [reachedServer] is false.
+  final DateTime? reachedAt;
 
   /// How many rows the server took.
   final int pushed;
@@ -127,6 +150,7 @@ final class SyncEngine implements SyncRunner {
     CrateStackErrors errors = const CrateStackErrors([]),
     String? Function()? scope,
     WipeGenerations? wipes,
+    LocalStore? store,
   }) : _wipes = wipes ?? WipeGenerations(),
        _rows = rows,
        _rowSync = rowSync,
@@ -134,7 +158,8 @@ final class SyncEngine implements SyncRunner {
        _collections = collections,
        _bump = bump,
        _errors = errors,
-       _scope = scope;
+       _scope = scope,
+       _store = store;
 
   final OwnedRows _rows;
   final RowSync? _rowSync;
@@ -146,6 +171,7 @@ final class SyncEngine implements SyncRunner {
   /// The account a run belongs to; a run whose account changed stops without touching the new one.
   final String? Function()? _scope;
   final WipeGenerations _wipes;
+  final LocalStore? _store;
 
   /// A sync caused by a signal (resume, reconnect, tick) within this long of the last one that
   /// reached the server does nothing. `start`, `manual` and `push` always run.
@@ -157,6 +183,9 @@ final class SyncEngine implements SyncRunner {
   Future<SyncReport>? _queued;
   DateTime? _lastReached;
   SyncReport? _lastReport;
+
+  /// When this engine last reached the server, or null before any sync succeeded.
+  DateTime? get lastReachedAt => _lastReached;
 
   /// Single-flight: a call while one runs joins it (the same `Future`). Never throws: the report
   /// says what failed.
@@ -331,10 +360,16 @@ final class SyncEngine implements SyncRunner {
     if (intents.offline) failure ??= const CrateStackOffline();
     if (intents.sessionEnded) failure ??= const CrateStackSessionEnded();
     if (changed.isNotEmpty) _bump(changed);
-    if (reached) _lastReached = clock.now();
+    DateTime? reachedAt;
+    if (reached) {
+      reachedAt = clock.now();
+      _lastReached = reachedAt;
+      await _persistLastReachedAt(reachedAt, scope, generation);
+    }
     final report = SyncReport(
       reason: reason,
       reachedServer: reached,
+      reachedAt: reachedAt,
       pushed: pushed,
       pulled: pulled,
       rolledBack: rolledBack,
@@ -343,6 +378,24 @@ final class SyncEngine implements SyncRunner {
     );
     _lastReport = report;
     return report;
+  }
+
+  Future<void> _persistLastReachedAt(
+    DateTime at,
+    String? scope,
+    int generation,
+  ) async {
+    final store = _store;
+    if (store == null || scope == null) return;
+    if (_scope != null &&
+        (_scope() != scope || _wipes.of(scope) != generation)) {
+      return;
+    }
+    try {
+      await store.write(lastReachedAtKey(scope), encodeLastReachedAt(at));
+    } on Object {
+      // A persistence hiccup must not fail an otherwise completed sync.
+    }
   }
 
   Future<int> _apply(
@@ -429,11 +482,15 @@ final class SyncEngine implements SyncRunner {
       // Free before the report is out, so that a caller that continues after this call finds the
       // engine idle (a `then` registered on the future would run a turn later).
       if (identical(_running, held.future)) _running = null;
+      final reached =
+          pushed > 0 || (failure != null && failure is! CrateStackOffline);
+      final reachedAt = reached ? (_lastReached ?? clock.now()) : null;
+      if (reached && _lastReached == null) _lastReached = reachedAt;
       held.complete(
         SyncReport(
           reason: SyncReason.manual,
-          reachedServer:
-              pushed > 0 || (failure != null && failure is! CrateStackOffline),
+          reachedServer: reached,
+          reachedAt: reachedAt,
           pushed: pushed,
           failure: failure,
         ),
@@ -471,7 +528,9 @@ final class SyncEngine implements SyncRunner {
     } on _AccountChanged {
       return result;
     }
-    _lastReached = clock.now();
+    final reachedAt = clock.now();
+    _lastReached = reachedAt;
+    await _persistLastReachedAt(reachedAt, scope, generation);
     if (changed.isNotEmpty) _bump(changed);
     return result;
   }
@@ -495,6 +554,7 @@ final syncEngine = Provider<SyncEngine>((ref) {
     errors: ref.watch(crateStackErrors),
     scope: () => ref.mounted ? scope : null,
     wipes: ref.watch(crateStackWipes),
+    store: ref.watch(localStore),
   );
 });
 

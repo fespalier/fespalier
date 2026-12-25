@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:fespalier/fespalier.dart'
     show
         Notifier,
@@ -9,6 +10,8 @@ import 'package:fespalier/fespalier.dart'
         appResumeSignal,
         reconnectSignal;
 
+import 'local_store.dart';
+import 'scope.dart';
 import 'sync_engine.dart';
 
 /// The periodic trigger: a `RefetchSignal` that never fires by itself (like core's
@@ -76,16 +79,21 @@ final class SyncTriggers {
 /// The triggers `autoSync` follows.
 final syncTriggers = Provider<SyncTriggers>((ref) => const SyncTriggers());
 
-/// What `autoSync` holds: whether a sync is running and what the last one did.
+/// What `autoSync` holds: whether a sync is running, what the last one did, and when the server
+/// was last reached.
 final class SyncStatus {
   /// A status.
-  const SyncStatus({this.isSyncing = false, this.last});
+  const SyncStatus({this.isSyncing = false, this.last, this.lastReachedAt});
 
   /// Whether a sync started by a trigger is running: for a banner.
   final bool isSyncing;
 
   /// The last report, or null before the first sync finished.
   final SyncReport? last;
+
+  /// When the server was last reached (for the current account), preserved across subsequent
+  /// offline or failed syncs and restored from [LocalStore] across restarts when scoped.
+  final DateTime? lastReachedAt;
 }
 
 /// The notifier of [autoSync].
@@ -97,11 +105,38 @@ class AutoSync extends Notifier<SyncStatus> {
   var _started = false;
   var _running = 0;
   SyncReport? _last;
+  DateTime? _lastReachedAt;
+  bool _scopeInit = false;
+  String? _scope;
+  LocalStore? _store;
+  WipeGenerations? _wipes;
+  int _wipeGen = 0;
+  int _readSeq = 0;
 
   @override
   SyncStatus build() {
     final triggers = ref.watch(syncTriggers);
     final runner = ref.watch(syncRunner);
+    final scope = ref.watch(crateStackScope);
+    final store = ref.watch(localStore);
+    final wipes = ref.watch(crateStackWipes);
+    final wipeGen = scope == null ? 0 : wipes.of(scope);
+    if (!_scopeInit ||
+        scope != _scope ||
+        !identical(store, _store) ||
+        !identical(wipes, _wipes) ||
+        wipeGen != _wipeGen) {
+      _scopeInit = true;
+      _scope = scope;
+      _store = store;
+      _wipes = wipes;
+      _wipeGen = wipeGen;
+      _lastReachedAt = null;
+      _readSeq++;
+      if (scope != null) {
+        _loadLastReachedAt(store, scope, _readSeq);
+      }
+    }
     // The signals are watched, not listened to: a change rebuilds this notifier, and the counts
     // kept in the fields tell which one moved.
     SyncReason? reason;
@@ -143,26 +178,91 @@ class AutoSync extends Notifier<SyncStatus> {
       if (triggers.onStart) reason = SyncReason.start;
     }
     if (reason != null) _start(runner, reason);
-    return SyncStatus(isSyncing: _running > 0, last: _last);
+    return SyncStatus(
+      isSyncing: _running > 0,
+      last: _last,
+      lastReachedAt: _lastReachedAt,
+    );
+  }
+
+  void _loadLastReachedAt(LocalStore store, String scope, int seq) {
+    try {
+      final raw = store.read(lastReachedAtKey(scope));
+      if (raw is String?) {
+        final parsed = parseLastReachedAt(raw);
+        if (parsed != null) _lastReachedAt = parsed;
+      } else {
+        unawaited(
+          raw.then<void>((value) {
+            if (!ref.mounted || seq != _readSeq) return;
+            final currentWipe = _wipes?.of(scope) ?? 0;
+            if (_scope != scope || currentWipe != _wipeGen) return;
+            final parsed = parseLastReachedAt(value);
+            if (parsed != null && _lastReachedAt == null) {
+              _lastReachedAt = parsed;
+              state = SyncStatus(
+                isSyncing: _running > 0,
+                last: _last,
+                lastReachedAt: _lastReachedAt,
+              );
+            }
+          }, onError: (Object _, StackTrace _) {}),
+        );
+      }
+    } on Object {
+      // Missing or unreadable timestamp leaves lastReachedAt null.
+    }
   }
 
   /// A side `then`, not a call from `build`: a sync bumps other providers, which Riverpod forbids
   /// while one is building.
   void _start(SyncRunner runner, SyncReason reason) {
     _running++;
+    final runScope = _scope;
+    final runStore = _store;
+    final runWipes = _wipes;
+    final runWipeGen = _wipeGen;
     unawaited(
       Future<void>.value()
           .then<SyncReport?>((_) => ref.mounted ? runner.sync(reason) : null)
           .then<void>(
-            (report) => _finish(report, runner, reason),
-            onError: (Object _, StackTrace _) => _finish(null, runner, reason),
+            (report) => _finish(
+              report,
+              runner,
+              reason,
+              runScope,
+              runStore,
+              runWipes,
+              runWipeGen,
+            ),
+            onError: (Object _, StackTrace _) => _finish(
+              null,
+              runner,
+              reason,
+              runScope,
+              runStore,
+              runWipes,
+              runWipeGen,
+            ),
           ),
     );
   }
 
-  void _finish(SyncReport? report, SyncRunner runner, SyncReason reason) {
+  void _finish(
+    SyncReport? report,
+    SyncRunner runner,
+    SyncReason reason,
+    String? runScope,
+    LocalStore? runStore,
+    WipeGenerations? runWipes,
+    int runWipeGen,
+  ) {
     _running--;
     if (!ref.mounted) return;
+    final currentWipe = runScope == null
+        ? 0
+        : (runWipes?.of(runScope) ?? _wipeGen);
+    final sameContext = _scope == runScope && currentWipe == runWipeGen;
     // A push is never held off by the minimum interval, so a push that came back skipped was
     // dropped: the engine it queued behind was replaced (its account changed, or a provider it
     // reads did) before it started. The change it announced is still unread, so the runner of now
@@ -172,8 +272,33 @@ class AutoSync extends Notifier<SyncStatus> {
       if (!identical(current, runner)) _start(current, SyncReason.push);
     }
     // A sync that was skipped (too recent) did nothing: the banner keeps the last real result.
-    if (report != null && !report.skipped) _last = report;
-    state = SyncStatus(isSyncing: _running > 0, last: _last);
+    if (sameContext && report != null && !report.skipped) {
+      _last = report;
+      if (report.reachedServer) {
+        final at = report.reachedAt ?? clock.now();
+        _lastReachedAt = at;
+        if (runScope != null && runStore != null) {
+          try {
+            final write = runStore.write(
+              lastReachedAtKey(runScope),
+              encodeLastReachedAt(at),
+            );
+            if (write is Future<void>) {
+              unawaited(
+                write.then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+              );
+            }
+          } on Object {
+            // Persistence failure leaves the in-memory timestamp intact.
+          }
+        }
+      }
+    }
+    state = SyncStatus(
+      isSyncing: _running > 0,
+      last: _last,
+      lastReachedAt: _lastReachedAt,
+    );
   }
 }
 

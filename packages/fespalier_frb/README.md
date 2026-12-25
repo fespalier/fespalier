@@ -28,12 +28,12 @@ dependencies:
     git:
       url: https://github.com/fespalier/fespalier
       path: packages/fespalier
-      ref: v0.27.0
+      ref: v0.28.0
   fespalier_frb:
     git:
       url: https://github.com/fespalier/fespalier
       path: packages/fespalier_frb
-      ref: v0.27.0
+      ref: v0.28.0
 ```
 
 <!-- x-release-please-end -->

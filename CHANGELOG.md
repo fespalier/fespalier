@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.28.0](https://github.com/fespalier/fespalier/compare/v0.27.0...v0.28.0) (2026-12-25)
+
+
+### Features
+
+* **fespalier_cratestack:** expose and persist lastReachedAt on SyncStatus ([#346](https://github.com/fespalier/fespalier/issues/346)) ([4f0982e](https://github.com/fespalier/fespalier/commit/4f0982e615390c159015ae2bc834a5245dc12107))
+
 ## [0.27.0](https://github.com/fespalier/fespalier/compare/v0.26.0...v0.27.0) (2026-12-03)
 
 
